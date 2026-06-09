@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=yes">
   <title>Kitsunebi RP • Школьная соцсеть</title>
-  <!-- Firebase SDK 9 (модульный, CDN) -->
+  <!-- Полный код социальной сети с Firebase Auth, Firestore и base64-изображениями -->
   <script type="module">
-    // ==================== ВАШ FIREBASE КОНФИГ ====================
+    // ==================== ТВОЙ FIREBASE КОНФИГ ====================
     const firebaseConfig = {
       apiKey: "AIzaSyDwipNmIuL4olWOYCfa_9jgZzLK65qmygg",
       authDomain: "kitsunebi12-d7930.firebaseapp.com",
@@ -17,7 +17,7 @@
       measurementId: "G-37HB929ER7"
     };
 
-    // ==================== ИМПОРТЫ FIREBASE (БЕЗ STORAGE) ====================
+    // ==================== ИМПОРТЫ ====================
     import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js";
     import {
       getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -30,12 +30,12 @@
       serverTimestamp
     } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js";
 
-    // Инициализация
+    // Инициализация Firebase
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    // ==================== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ====================
+    // ==================== ГЛОБАЛЬНОЕ СОСТОЯНИЕ ====================
     let currentUser = null;
     let currentUserDoc = null;
     let lastVisiblePost = null;
@@ -43,13 +43,14 @@
     let currentView = 'feed';
     let selectedPostId = null;
 
+    // DOM-элементы
     const mainViewEl = document.getElementById('main-view');
     const modalOverlay = document.getElementById('modal-overlay');
     const modalContent = document.getElementById('modal-content');
     const toastEl = document.getElementById('toast');
     const newPostArea = document.getElementById('new-post-area');
 
-    // ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
+    // ==================== УТИЛИТЫ ====================
     function showToast(message, type = 'info') {
       toastEl.textContent = message;
       toastEl.className = `toast show ${type}`;
@@ -59,35 +60,29 @@
     function showModal(html) {
       modalContent.innerHTML = html;
       modalOverlay.classList.add('active');
-      modalContent.classList.add('modal-enter');
-      setTimeout(() => modalContent.classList.remove('modal-enter'), 300);
     }
-
-    function closeModal() {
+    window.closeModal = () => {
       modalOverlay.classList.remove('active');
       selectedPostId = null;
-    }
+    };
 
     function formatDate(timestamp) {
       if (!timestamp) return '';
       const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
-      return date.toLocaleString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      return date.toLocaleString('ru-RU', {
+        day: 'numeric', month: 'short', year: 'numeric',
+        hour: '2-digit', minute: '2-digit'
+      });
     }
 
-    async function fetchUserDoc(uid) {
-      const snap = await getDoc(doc(db, 'users', uid));
-      return snap.exists() ? snap.data() : null;
-    }
-
-    // ==================== КОНВЕРТЕР ФАЙЛА В BASE64 (С ЖАТИЕМ) ====================
+    // Сжатие изображения и перевод в base64 (для безопасного хранения в Firestore)
     function fileToBase64(file) {
       return new Promise((resolve, reject) => {
-        if (!file) { resolve(''); return; }
+        if (!file) return resolve('');
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = () => {
           const img = new Image();
           img.onload = () => {
-            // Сжимаем до 400px по большей стороне, чтобы не превысить 1 МБ
             const maxSize = 400;
             let width = img.width;
             let height = img.height;
@@ -105,45 +100,43 @@
             canvas.height = height;
             const ctx = canvas.getContext('2d');
             ctx.drawImage(img, 0, 0, width, height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.7); // качество 70%
-            resolve(dataUrl);
+            resolve(canvas.toDataURL('image/jpeg', 0.7));
           };
           img.onerror = reject;
-          img.src = e.target.result;
+          img.src = reader.result;
         };
         reader.onerror = reject;
         reader.readAsDataURL(file);
       });
     }
 
-    // ==================== СОЗДАНИЕ НАЧАЛЬНЫХ ПОЛЬЗОВАТЕЛЕЙ ====================
-    async function createUserIfNotExists(email, password, username, displayName, role = 'user', verified = false) {
-      try {
-        await signInWithEmailAndPassword(auth, email, password);
-        await signOut(auth);
-      } catch (err) {
-        if (err.code === 'auth/user-not-found') {
-          try {
-            const cred = await createUserWithEmailAndPassword(auth, email, password);
-            const uid = cred.user.uid;
-            await setDoc(doc(db, 'users', uid), {
-              username, displayName, email,
-              avatarData: '', role, banned: false, verified,
-              createdAt: serverTimestamp(), postsCount: 0
-            });
-            await setDoc(doc(db, 'usernames', username), { uid });
-            await signOut(auth);
-          } catch (createErr) { console.error(createErr); }
-        }
-      }
+    // Безопасное получение/создание документа пользователя
+    async function ensureUserDoc(uid, email) {
+      const ref = doc(db, 'users', uid);
+      const snap = await getDoc(ref);
+      if (snap.exists()) return snap.data();
+      // Если профиля нет – создаём автоматически
+      const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      const newDoc = {
+        username,
+        displayName: email.split('@')[0],
+        email,
+        avatarData: '',
+        role: 'user',
+        banned: false,
+        verified: false,
+        createdAt: serverTimestamp(),
+        postsCount: 0
+      };
+      await setDoc(ref, newDoc);
+      // Резервируем username
+      const unameRef = doc(db, 'usernames', username);
+      const unameSnap = await getDoc(unameRef);
+      if (!unameSnap.exists()) await setDoc(unameRef, { uid });
+      return newDoc;
     }
 
-    async function tryCreateInitialAccounts() {
-      await createUserIfNotExists('admin@kitsunebi.ru', 'admin123', 'admin', 'Администратор', 'admin', true);
-      await createUserIfNotExists('test@kitsunebi.ru', 'test123', 'test', 'Тестовый Аккаунт', 'user', false);
-    }
-
-    // ==================== АВТОРИЗАЦИЯ ====================
+    // ================== АВТОРИЗАЦИЯ ==================
     window.login = async () => {
       const email = document.getElementById('login-email').value.trim();
       const password = document.getElementById('login-password').value;
@@ -162,156 +155,131 @@
       const displayName = document.getElementById('reg-displayname').value.trim();
       const avatarFile = document.getElementById('reg-avatar').files[0];
 
-      if (!email || !password || !username || !displayName) return showToast('Заполните все поля', 'error');
-      if (password.length < 6) return showToast('Минимум 6 символов в пароле', 'error');
-      if (!/^[a-z0-9_]{3,20}$/.test(username)) return showToast('Username: 3-20 латинских символов или _', 'error');
+      if (!email || !password || !username || !displayName)
+        return showToast('Заполните все поля', 'error');
+      if (password.length < 6) return showToast('Пароль минимум 6 символов', 'error');
+      if (!/^[a-z0-9_]{3,20}$/.test(username))
+        return showToast('Username: 3-20 латиница, цифры, _', 'error');
 
       try {
-        const usernameDoc = await getDoc(doc(db, 'usernames', username));
-        if (usernameDoc.exists()) return showToast('Username занят', 'error');
+        // Проверка уникальности username
+        const unameSnap = await getDoc(doc(db, 'usernames', username));
+        if (unameSnap.exists()) return showToast('Этот username уже занят', 'error');
 
         const cred = await createUserWithEmailAndPassword(auth, email, password);
         const uid = cred.user.uid;
         let avatarData = '';
-        if (avatarFile) {
-          avatarData = await fileToBase64(avatarFile);
-        }
+        if (avatarFile) avatarData = await fileToBase64(avatarFile);
+
         await setDoc(doc(db, 'users', uid), {
-          username, displayName, email, avatarData,
-          role: 'user', banned: false, verified: false,
-          createdAt: serverTimestamp(), postsCount: 0
+          username,
+          displayName,
+          email,
+          avatarData,
+          role: 'user',
+          banned: false,
+          verified: false,
+          createdAt: serverTimestamp(),
+          postsCount: 0
         });
         await setDoc(doc(db, 'usernames', username), { uid });
         showToast('Добро пожаловать в Kitsunebi!', 'success');
-      } catch (err) { showToast('Ошибка: ' + err.message, 'error'); }
+      } catch (err) {
+        showToast('Ошибка регистрации: ' + err.message, 'error');
+      }
     };
 
     window.logout = async () => {
       await signOut(auth);
-      currentUser = null; currentUserDoc = null;
+      currentUser = null;
+      currentUserDoc = null;
       showToast('До встречи!', 'info');
     };
 
-    // ==================== ПРОФИЛЬ ====================
+    // ================== ПРОФИЛЬ ==================
     window.loadProfile = async (uid) => {
       if (!uid) uid = currentUser?.uid;
       if (!uid) return;
-      const userDoc = await fetchUserDoc(uid);
-      if (!userDoc) return showToast('Пользователь не найден', 'error');
-      
+      const userDoc = await getDoc(doc(db, 'users', uid));
+      if (!userDoc.exists()) return showToast('Пользователь не найден', 'error');
+      const u = userDoc.data();
       const isOwner = currentUser && currentUser.uid === uid;
-      const bannedText = userDoc.banned ? '<span class="badge ban">ЗАБАНЕН</span>' : '';
-      const verifiedIcon = userDoc.verified ? '<span class="verified-icon">✅</span>' : '';
-      const roleBadge = userDoc.role === 'admin' ? '<span class="badge admin">Админ</span>' : '';
-
-      let html = `
+      const html = `
         <div class="profile-card animate-fade-in-up">
-          <img src="${userDoc.avatarData || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect fill=%22%23444%22 width=%22100%22 height=%22100%22/%3E%3Ctext x=%2250%22 y=%2260%22 font-size=%2240%22 text-anchor=%22middle%22 fill=%22white%22%3E${userDoc.username[0].toUpperCase()}%3C/text%3E%3C/svg%3E'}" class="profile-avatar" alt="аватар">
-          <h2>${userDoc.displayName} ${verifiedIcon}</h2>
-          <p>@${userDoc.username} ${roleBadge} ${bannedText}</p>
-          <p>Постов: ${userDoc.postsCount || 0} • Регистрация: ${formatDate(userDoc.createdAt)}</p>
-          ${isOwner ? `<button class="btn" onclick="showEditProfileModal()">✏️ Редактировать профиль</button>` : ''}
+          <img src="${u.avatarData || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect fill=%22%23444%22 width=%22100%22 height=%22100%22/%3E%3Ctext x=%2250%22 y=%2260%22 font-size=%2240%22 text-anchor=%22middle%22 fill=%22white%22%3E' + u.username[0].toUpperCase() + '%3C/text%3E%3C/svg%3E'}" class="profile-avatar">
+          <h2>${u.displayName} ${u.verified ? '✅' : ''}</h2>
+          <p>@${u.username} ${u.role === 'admin' ? '<span class="badge admin">Админ</span>' : ''} ${u.banned ? '<span class="badge ban">ЗАБАНЕН</span>' : ''}</p>
+          <p>Постов: ${u.postsCount || 0} • Регистрация: ${formatDate(u.createdAt)}</p>
+          ${isOwner ? '<button class="btn" onclick="showEditProfileModal()">✏️ Редактировать</button>' : ''}
         </div>
       `;
       mainViewEl.innerHTML = html;
       currentView = 'profile';
-      updateHeaderButtons();
+      updateNav();
     };
 
     window.showEditProfileModal = () => {
       if (!currentUserDoc) return;
-      const html = `
-        <h3>Редактирование профиля</h3>
-        <div class="form-group">
-          <label>Имя</label>
-          <input type="text" id="edit-name" value="${currentUserDoc.displayName}" maxlength="50">
-        </div>
-        <div class="form-group">
-          <label>Новый аватар</label>
-          <input type="file" id="edit-avatar" accept="image/*">
-        </div>
-        <div class="form-group">
-          <label>Новый пароль (оставьте пустым, если не меняете)</label>
-          <input type="password" id="edit-password" placeholder="Минимум 6 символов">
-        </div>
-        <div class="form-group">
-          <label>Подтвердите пароль</label>
-          <input type="password" id="edit-password-confirm" placeholder="Повторите пароль">
-        </div>
+      showModal(`
+        <h3>Редактировать профиль</h3>
+        <div class="form-group"><label>Имя</label><input id="edit-name" value="${currentUserDoc.displayName}" maxlength="50"></div>
+        <div class="form-group"><label>Новый аватар</label><input type="file" id="edit-avatar" accept="image/*"></div>
+        <div class="form-group"><label>Новый пароль (оставьте пустым)</label><input type="password" id="edit-pass" placeholder="Минимум 6 символов"></div>
+        <div class="form-group"><label>Подтвердите пароль</label><input type="password" id="edit-pass-confirm" placeholder="Повторите"></div>
         <div class="modal-actions">
           <button class="btn" onclick="saveProfile()">Сохранить</button>
           <button class="btn outline" onclick="closeModal()">Отмена</button>
         </div>
-      `;
-      showModal(html);
+      `);
     };
 
     window.saveProfile = async () => {
-      const newName = document.getElementById('edit-name').value.trim();
-      const newPassword = document.getElementById('edit-password').value;
-      const passwordConfirm = document.getElementById('edit-password-confirm').value;
-      const avatarFile = document.getElementById('edit-avatar').files[0];
-
-      if (!newName) return showToast('Имя не может быть пустым', 'error');
-
+      const name = document.getElementById('edit-name').value.trim();
+      const pass = document.getElementById('edit-pass').value;
+      const passConfirm = document.getElementById('edit-pass-confirm').value;
+      const file = document.getElementById('edit-avatar').files[0];
+      if (!name) return showToast('Имя не может быть пустым', 'error');
       try {
-        const updates = { displayName: newName };
-        
-        if (avatarFile) {
-          updates.avatarData = await fileToBase64(avatarFile);
+        const updates = { displayName: name };
+        if (file) updates.avatarData = await fileToBase64(file);
+        if (pass) {
+          if (pass !== passConfirm) return showToast('Пароли не совпадают', 'error');
+          if (pass.length < 6) return showToast('Минимум 6 символов', 'error');
+          await updatePassword(currentUser, pass);
         }
-
-        if (newPassword) {
-          if (newPassword !== passwordConfirm) {
-            return showToast('Пароли не совпадают', 'error');
-          }
-          if (newPassword.length < 6) {
-            return showToast('Пароль минимум 6 символов', 'error');
-          }
-          await updatePassword(currentUser, newPassword);
-        }
-
         await updateDoc(doc(db, 'users', currentUser.uid), updates);
-        currentUserDoc = { ...currentUserDoc, ...updates };
+        Object.assign(currentUserDoc, updates);
         closeModal();
         showToast('Профиль обновлён', 'success');
-        loadProfile(currentUser.uid);
+        loadProfile();
       } catch (err) {
         showToast('Ошибка: ' + err.message, 'error');
       }
     };
 
-    // ==================== ЛЕНТА ПОСТОВ ====================
+    // ================== ЛЕНТА ПОСТОВ ==================
     window.loadFeed = async (loadMore = false) => {
       if (!loadMore) {
         lastVisiblePost = null;
         mainViewEl.innerHTML = '<div class="loader"></div>';
       }
-
       let q = query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(pageSize));
       if (loadMore && lastVisiblePost) {
         q = query(collection(db, 'posts'), orderBy('createdAt', 'desc'), startAfter(lastVisiblePost), limit(pageSize));
       }
-
       try {
         const snapshot = await getDocs(q);
         if (snapshot.empty && !loadMore) {
           mainViewEl.innerHTML = '<div class="empty-state">Лента пуста. Напишите первый пост!</div>';
           return;
         }
-
-        if (!loadMore) {
-          mainViewEl.innerHTML = '';
-        }
-
+        if (!loadMore) mainViewEl.innerHTML = '';
         snapshot.forEach(docSnap => {
           const post = docSnap.data();
           post.id = docSnap.id;
           renderPost(post, mainViewEl);
         });
-
         lastVisiblePost = snapshot.docs[snapshot.docs.length - 1];
-        
         if (snapshot.docs.length === pageSize) {
           const loadBtn = document.createElement('button');
           loadBtn.className = 'btn load-more';
@@ -319,44 +287,34 @@
           loadBtn.onclick = () => loadFeed(true);
           mainViewEl.appendChild(loadBtn);
         }
-
         currentView = 'feed';
-        updateHeaderButtons();
+        updateNav();
       } catch (err) {
         showToast('Ошибка загрузки ленты: ' + err.message, 'error');
       }
     };
 
     function renderPost(post, container) {
-      const verifiedIcon = post.verified ? '<span class="verified-icon">✅</span>' : '';
       const likeCount = post.likesCount || (post.likes ? post.likes.length : 0);
-      const isLiked = currentUser && post.likes && post.likes.includes(currentUser.uid);
-      const likeClass = isLiked ? 'liked' : '';
-
+      const liked = currentUser && post.likes && post.likes.includes(currentUser.uid);
       const postEl = document.createElement('div');
       postEl.className = 'post animate-fade-in-up';
       postEl.innerHTML = `
         <div class="post-header">
-          <img src="${post.authorAvatar || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 40 40%22%3E%3Crect fill=%22%23444%22 width=%2240%22 height=%2240%22/%3E%3Ctext x=%2220%22 y=%2226%22 font-size=%2216%22 text-anchor=%22middle%22 fill=%22white%22%3E${post.authorUsername[0].toUpperCase()}%3C/text%3E%3C/svg%3E'}" class="post-avatar" 
-               onclick="loadProfile('${post.authorId}')">
+          <img src="${post.authorAvatar || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 40 40%22%3E%3Crect fill=%22%23444%22 width=%2240%22 height=%2240%22/%3E%3Ctext x=%2220%22 y=%2226%22 font-size=%2216%22 text-anchor=%22middle%22 fill=%22white%22%3E' + (post.authorUsername?.[0]?.toUpperCase() || 'U') + '%3C/text%3E%3C/svg%3E'}" class="post-avatar" onclick="loadProfile('${post.authorId}')">
           <div>
-            <strong>${post.authorDisplayName} ${verifiedIcon}</strong>
+            <strong>${post.authorDisplayName} ${post.verified ? '✅' : ''}</strong>
             <span class="username">@${post.authorUsername}</span>
             <span class="date">${formatDate(post.createdAt)}</span>
           </div>
         </div>
         <div class="post-body" onclick="openPostModal('${post.id}')">${escapeHtml(post.text)}</div>
-        ${post.imageData ? `<img src="${post.imageData}" class="post-image" alt="изображение" onclick="openPostModal('${post.id}')">` : ''}
+        ${post.imageData ? `<img src="${post.imageData}" class="post-image" onclick="openPostModal('${post.id}')">` : ''}
         <div class="post-actions">
-          <span class="action like-btn ${likeClass}" data-postid="${post.id}">
-            ❤️ <span class="like-count">${likeCount}</span>
-          </span>
-          <span class="action comment-btn" data-postid="${post.id}">
-            💬 <span>${post.commentsCount || 0}</span>
-          </span>
+          <span class="action like-btn ${liked ? 'liked' : ''}" data-postid="${post.id}">❤️ <span>${likeCount}</span></span>
+          <span class="action comment-btn" data-postid="${post.id}">💬 <span>${post.commentsCount || 0}</span></span>
         </div>
       `;
-      
       postEl.querySelector('.like-btn').addEventListener('click', (e) => {
         e.stopPropagation();
         toggleLike(post.id);
@@ -365,14 +323,11 @@
         e.stopPropagation();
         openPostModal(post.id);
       });
-
       container.appendChild(postEl);
     }
 
     window.toggleLike = async (postId) => {
-      if (!currentUser) return showToast('Войдите, чтобы лайкать', 'error');
-      if (currentUserDoc?.banned) return showToast('Вы забанены', 'error');
-      
+      if (!currentUser || currentUserDoc?.banned) return;
       const postRef = doc(db, 'posts', postId);
       try {
         await runTransaction(db, async (transaction) => {
@@ -393,37 +348,27 @@
           }
         });
       } catch (err) {
-        showToast('Ошибка: ' + err.message, 'error');
+        showToast('Ошибка лайка', 'error');
       }
     };
 
     window.createPost = async () => {
-      if (!currentUser) return showToast('Войдите, чтобы писать посты', 'error');
-      if (currentUserDoc?.banned) return showToast('Вы забанены. Посты запрещены.', 'error');
-      
+      if (!currentUser || currentUserDoc?.banned) return showToast('Нельзя', 'error');
       const text = document.getElementById('new-post-text').value.trim();
       const imageFile = document.getElementById('new-post-image').files[0];
-      
-      if (!text && !imageFile) return showToast('Напишите текст или прикрепите картинку', 'error');
+      if (!text && !imageFile) return showToast('Текст или картинка обязательны', 'error');
       if (text.length > 500) return showToast('Максимум 500 символов', 'error');
-      
       if (!localStorage.getItem('rpAccepted')) {
-        const accept = confirm('Напоминаем: посты только в рамках RP школы Kitsunebi. Реальный мир, политика, религия запрещены. Нарушение = бан. Продолжить?');
-        if (!accept) return;
+        if (!confirm('Напоминаем: посты только в рамках RP школы Kitsunebi. Реальный мир, политика, религия запрещены. Нарушение = бан. Продолжить?')) return;
         localStorage.setItem('rpAccepted', 'true');
       }
-
       const publishBtn = document.getElementById('publish-btn');
       publishBtn.disabled = true;
       publishBtn.textContent = 'Публикация...';
-
       try {
         let imageData = '';
-        if (imageFile) {
-          imageData = await fileToBase64(imageFile);
-        }
-
-        const postData = {
+        if (imageFile) imageData = await fileToBase64(imageFile);
+        await setDoc(doc(collection(db, 'posts')), {
           authorId: currentUser.uid,
           authorUsername: currentUserDoc.username,
           authorDisplayName: currentUserDoc.displayName,
@@ -435,41 +380,33 @@
           likes: [],
           likesCount: 0,
           commentsCount: 0
-        };
-
-        await setDoc(doc(collection(db, 'posts')), postData);
-        await updateDoc(doc(db, 'users', currentUser.uid), {
-          postsCount: increment(1)
         });
-
+        await updateDoc(doc(db, 'users', currentUser.uid), { postsCount: increment(1) });
         document.getElementById('new-post-text').value = '';
         document.getElementById('new-post-image').value = '';
         showToast('Пост опубликован!', 'success');
         loadFeed();
       } catch (err) {
-        showToast('Ошибка публикации: ' + err.message, 'error');
+        showToast('Ошибка: ' + err.message, 'error');
       } finally {
         publishBtn.disabled = false;
         publishBtn.textContent = '📢 Опубликовать';
       }
     };
 
-    // ==================== МОДАЛКА ПОСТА И КОММЕНТАРИИ ====================
     window.openPostModal = async (postId) => {
       selectedPostId = postId;
       try {
         const postSnap = await getDoc(doc(db, 'posts', postId));
         if (!postSnap.exists()) return showToast('Пост не найден', 'error');
-        const post = postSnap.data();
-        post.id = postSnap.id;
-
-        let html = `<div class="modal-post">`;
-        html += `<div class="post-header">
-          <img src="${post.authorAvatar || 'data:image/svg+xml,...'}" class="post-avatar">
-          <div><strong>${post.authorDisplayName} ${post.verified ? '✅' : ''}</strong> @${post.authorUsername} • ${formatDate(post.createdAt)}</div>
-        </div>
-        <div class="post-body">${escapeHtml(post.text)}</div>
-        ${post.imageData ? `<img src="${post.imageData}" class="post-image">` : ''}
+        const p = postSnap.data();
+        let html = `<div class="modal-post">
+          <div class="post-header">
+            <img src="${p.authorAvatar || 'data:image/svg+xml,...'}" class="post-avatar">
+            <div><strong>${p.authorDisplayName} ${p.verified ? '✅' : ''}</strong> @${p.authorUsername} • ${formatDate(p.createdAt)}</div>
+          </div>
+          <div class="post-body">${escapeHtml(p.text)}</div>
+          ${p.imageData ? `<img src="${p.imageData}" class="post-image">` : ''}
         </div>
         <hr>
         <h4>Комментарии</h4>
@@ -478,35 +415,30 @@
           <textarea id="comment-text" placeholder="Ваш комментарий..." maxlength="300"></textarea>
           <button class="btn" onclick="addComment('${postId}')">💬 Отправить</button>
         </div>`;
-        
         showModal(html);
-
         const commentsSnap = await getDocs(query(collection(db, 'comments'), where('postId', '==', postId), orderBy('createdAt', 'asc')));
-        const commentsHTML = commentsSnap.empty 
+        const commentsHtml = commentsSnap.empty
           ? '<p class="empty-state">Нет комментариев</p>'
           : commentsSnap.docs.map(doc => {
               const c = doc.data();
-              return `<div class="comment animate-fade-in-up">
+              return `<div class="comment">
                 <strong>${c.authorDisplayName} ${c.verified ? '✅' : ''}</strong> @${c.authorUsername} • ${formatDate(c.createdAt)}
                 <p>${escapeHtml(c.text)}</p>
               </div>`;
             }).join('');
-        document.getElementById('comments-container').innerHTML = commentsHTML;
+        document.getElementById('comments-container').innerHTML = commentsHtml;
       } catch (err) {
         showToast('Ошибка: ' + err.message, 'error');
       }
     };
 
     window.addComment = async (postId) => {
-      if (!currentUser) return showToast('Войдите для комментариев', 'error');
-      if (currentUserDoc?.banned) return showToast('Вы забанены', 'error');
-      
+      if (!currentUser || currentUserDoc?.banned) return showToast('Нельзя', 'error');
       const text = document.getElementById('comment-text').value.trim();
-      if (!text) return showToast('Введите текст комментария', 'error');
+      if (!text) return showToast('Введите текст', 'error');
       if (text.length > 300) return showToast('Максимум 300 символов', 'error');
-
       try {
-        const commentData = {
+        await setDoc(doc(collection(db, 'comments')), {
           postId,
           authorId: currentUser.uid,
           authorUsername: currentUserDoc.username,
@@ -515,10 +447,8 @@
           verified: currentUserDoc.verified || false,
           text,
           createdAt: serverTimestamp()
-        };
-        await setDoc(doc(collection(db, 'comments')), commentData);
+        });
         await updateDoc(doc(db, 'posts', postId), { commentsCount: increment(1) });
-        
         document.getElementById('comment-text').value = '';
         openPostModal(postId);
       } catch (err) {
@@ -526,28 +456,24 @@
       }
     };
 
-    // ==================== АДМИН-ПАНЕЛЬ ====================
+    // ================== АДМИН-ПАНЕЛЬ ==================
     window.loadAdminPanel = async () => {
-      if (!currentUserDoc || currentUserDoc.role !== 'admin') {
-        return showToast('Доступ запрещён', 'error');
-      }
+      if (!currentUserDoc || currentUserDoc.role !== 'admin') return showToast('Доступ запрещён', 'error');
       currentView = 'admin';
-      updateHeaderButtons();
+      updateNav();
       mainViewEl.innerHTML = '<div class="loader"></div>';
-
       try {
-        const usersSnap = await getDocs(collection(db, 'users'));
-        const users = usersSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-
-        const postsSnap = await getDocs(query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(50)));
-        const posts = postsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-
+        const [usersSnap, postsSnap] = await Promise.all([
+          getDocs(collection(db, 'users')),
+          getDocs(query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(50)))
+        ]);
         let html = `<h2>Админ-панель</h2>
-          <input type="text" id="admin-user-search" placeholder="🔍 Поиск по username или email" oninput="filterAdminUsers()">
+          <input type="text" id="admin-search" class="search-input" placeholder="🔍 Поиск по username или email" oninput="filterAdminUsers()">
           <div id="admin-users-list">`;
-        
-        users.forEach(u => {
-          html += `<div class="admin-user animate-slide-left" data-username="${u.username}" data-email="${u.email}">
+        usersSnap.forEach(doc => {
+          const u = doc.data();
+          u.id = doc.id;
+          html += `<div class="admin-user" data-username="${u.username}" data-email="${u.email}">
             <span>${u.displayName} (@${u.username}) - ${u.email} [${u.role}] ${u.banned ? '🚫' : ''} ${u.verified ? '✅' : ''}</span>
             <div class="admin-actions">
               <button class="btn small" onclick="toggleBan('${u.id}', ${!u.banned})">${u.banned ? 'Разбанить' : 'Забанить'}</button>
@@ -556,12 +482,12 @@
             </div>
           </div>`;
         });
-
         html += `</div><h3>Последние посты</h3><div id="admin-posts-list">`;
-        posts.forEach(p => {
-          html += `<div class="admin-post animate-slide-right">
-            <p><strong>${p.authorDisplayName}</strong>: ${escapeHtml(p.text.substring(0, 100))}</p>
-            <button class="btn small danger" onclick="deletePost('${p.id}')">🗑 Удалить</button>
+        postsSnap.forEach(doc => {
+          const p = doc.data();
+          html += `<div class="admin-post">
+            <p><strong>${p.authorDisplayName}</strong>: ${escapeHtml(p.text?.substring(0, 100) || '')}</p>
+            <button class="btn small danger" onclick="deletePost('${doc.id}')">🗑 Удалить</button>
           </div>`;
         });
         html += '</div>';
@@ -572,75 +498,55 @@
     };
 
     window.filterAdminUsers = () => {
-      const search = document.getElementById('admin-user-search').value.toLowerCase();
+      const search = document.getElementById('admin-search')?.value.toLowerCase() || '';
       document.querySelectorAll('.admin-user').forEach(el => {
-        const username = el.dataset.username;
-        const email = el.dataset.email;
-        el.style.display = (username.includes(search) || email.includes(search)) ? '' : 'none';
+        el.style.display = (el.dataset.username.includes(search) || el.dataset.email.includes(search)) ? '' : 'none';
       });
     };
 
     window.toggleBan = async (uid, ban) => {
-      try {
-        await updateDoc(doc(db, 'users', uid), { banned: ban });
-        showToast(ban ? 'Пользователь забанен' : 'Бан снят', 'success');
-        loadAdminPanel();
-      } catch (err) {
-        showToast('Ошибка: ' + err.message, 'error');
-      }
+      await updateDoc(doc(db, 'users', uid), { banned: ban });
+      showToast(ban ? 'Пользователь забанен' : 'Бан снят', 'success');
+      loadAdminPanel();
     };
-
     window.toggleVerified = async (uid, verified) => {
-      try {
-        await updateDoc(doc(db, 'users', uid), { verified });
-        showToast(verified ? 'Галочка выдана' : 'Галочка снята', 'success');
-        loadAdminPanel();
-      } catch (err) {
-        showToast('Ошибка: ' + err.message, 'error');
-      }
+      await updateDoc(doc(db, 'users', uid), { verified });
+      showToast(verified ? 'Галочка выдана' : 'Галочка снята', 'success');
+      loadAdminPanel();
     };
-
     window.changeRole = async (uid, newRole) => {
-      try {
-        await updateDoc(doc(db, 'users', uid), { role: newRole });
-        showToast(`Роль изменена на ${newRole}`, 'success');
-        loadAdminPanel();
-      } catch (err) {
-        showToast('Ошибка: ' + err.message, 'error');
-      }
+      await updateDoc(doc(db, 'users', uid), { role: newRole });
+      showToast('Роль изменена', 'success');
+      loadAdminPanel();
     };
-
     window.deletePost = async (postId) => {
       if (!confirm('Удалить пост навсегда?')) return;
-      try {
-        await deleteDoc(doc(db, 'posts', postId));
-        showToast('Пост удалён', 'success');
-        loadAdminPanel();
-      } catch (err) {
-        showToast('Ошибка: ' + err.message, 'error');
-      }
+      await deleteDoc(doc(db, 'posts', postId));
+      showToast('Пост удалён', 'success');
+      loadAdminPanel();
     };
 
-    // ==================== ТЕМА ====================
+    // ================== ТЕМА ==================
     window.toggleTheme = () => {
       document.body.classList.toggle('light-theme');
-      const theme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
-      localStorage.setItem('theme', theme);
+      localStorage.setItem('theme', document.body.classList.contains('light-theme') ? 'light' : 'dark');
     };
 
-    // ==================== НАВИГАЦИЯ ====================
-    function updateHeaderButtons() {
+    // ================== НАВИГАЦИЯ ==================
+    function updateNav() {
       const nav = document.getElementById('nav-buttons');
       if (!currentUser) {
         nav.innerHTML = `<button class="btn" onclick="showAuthForm()">Вход / Регистрация</button>`;
         return;
       }
-      let btns = `<button class="btn ${currentView==='feed'?'active':''}" onclick="loadFeed()">📰 Лента</button>
-        <button class="btn ${currentView==='profile'?'active':''}" onclick="loadProfile()">👤 Профиль</button>`;
+      let btns = `
+        <button class="btn ${currentView === 'feed' ? 'active' : ''}" onclick="loadFeed()">📰 Лента</button>
+        <button class="btn ${currentView === 'profile' ? 'active' : ''}" onclick="loadProfile()">👤 Профиль</button>`;
       if (currentUserDoc?.role === 'admin') {
-        btns += `<button class="btn ${currentView==='admin'?'active':''}" onclick="loadAdminPanel()">⚙️ Админ</button>`;
+        btns += `<button class="btn ${currentView === 'admin' ? 'active' : ''}" onclick="loadAdminPanel()">⚙️ Админ</button>`;
       }
-      btns += `<button class="btn" onclick="toggleTheme()">🌓 Тема</button>
+      btns += `
+        <button class="btn" onclick="toggleTheme()">🌓 Тема</button>
         <button class="btn" onclick="logout()">🚪 Выход</button>`;
       nav.innerHTML = btns;
     }
@@ -656,38 +562,20 @@
               <button class="btn" id="tab-register-btn" onclick="switchAuthTab('register')">Регистрация</button>
             </div>
             <div id="login-form" class="auth-form">
-              <div class="input-group">
-                <span>📧</span>
-                <input type="email" id="login-email" placeholder="Email">
-              </div>
-              <div class="input-group">
-                <span>🔒</span>
-                <input type="password" id="login-password" placeholder="Пароль">
-              </div>
+              <div class="input-group"><span>📧</span><input type="email" id="login-email" placeholder="Email"></div>
+              <div class="input-group"><span>🔒</span><input type="password" id="login-password" placeholder="Пароль"></div>
               <button class="btn full-width" onclick="login()">Войти</button>
             </div>
             <div id="register-form" class="auth-form hidden">
               <div class="register-warning">
                 ⚠️ Все посты строго в RP-вселенной Kitsunebi. Запрещены реальный мир, политика, религия. Нарушение = бан.
               </div>
-              <div class="input-group">
-                <span>📧</span>
-                <input type="email" id="reg-email" placeholder="Email">
-              </div>
-              <div class="input-group">
-                <span>🔒</span>
-                <input type="password" id="reg-password" placeholder="Пароль (мин 6 символов)">
-              </div>
-              <div class="input-group">
-                <span>👤</span>
-                <input type="text" id="reg-username" placeholder="Username (латиница, 3-20)">
-              </div>
-              <div class="input-group">
-                <span>📛</span>
-                <input type="text" id="reg-displayname" placeholder="Отображаемое имя">
-              </div>
+              <div class="input-group"><span>📧</span><input type="email" id="reg-email" placeholder="Email"></div>
+              <div class="input-group"><span>🔒</span><input type="password" id="reg-password" placeholder="Пароль (мин 6)"></div>
+              <div class="input-group"><span>👤</span><input type="text" id="reg-username" placeholder="Username (латиница, 3-20)"></div>
+              <div class="input-group"><span>📛</span><input type="text" id="reg-displayname" placeholder="Отображаемое имя"></div>
               <div class="custom-file-upload">
-                <input type="file" id="reg-avatar" accept="image/*" onchange="updateFileName(this, 'avatar-name')">
+                <input type="file" id="reg-avatar" accept="image/*" onchange="document.getElementById('avatar-name').textContent = this.files[0]?.name || 'Файл не выбран'">
                 <label for="reg-avatar" class="file-label">📷 Выбрать аватар</label>
                 <span id="avatar-name" class="file-name">Файл не выбран</span>
               </div>
@@ -695,17 +583,6 @@
             </div>
           </div>
         </div>`;
-      currentView = 'auth';
-      updateHeaderButtons();
-    };
-
-    window.updateFileName = (input, spanId) => {
-      const span = document.getElementById(spanId);
-      if (input.files.length > 0) {
-        span.textContent = input.files[0].name;
-      } else {
-        span.textContent = 'Файл не выбран';
-      }
     };
 
     window.switchAuthTab = (tab) => {
@@ -715,64 +592,46 @@
       document.getElementById('tab-register-btn').classList.toggle('active', tab === 'register');
     };
 
-    // ==================== УТИЛИТЫ ====================
     function escapeHtml(text) {
       const div = document.createElement('div');
-      div.textContent = text;
+      div.textContent = text || '';
       return div.innerHTML;
     }
 
+    // Закрытие модалки по оверлею
     modalOverlay.addEventListener('click', (e) => {
       if (e.target === modalOverlay) closeModal();
     });
 
     function updateNewPostVisibility() {
-      if (currentUser && !currentUserDoc?.banned) {
-        newPostArea.style.display = 'block';
-      } else {
-        newPostArea.style.display = 'none';
-      }
+      newPostArea.style.display = (currentUser && !currentUserDoc?.banned) ? 'block' : 'none';
     }
 
-    // ==================== ИНИЦИАЛИЗАЦИЯ ====================
+    // ================== СТАРТ ПРИЛОЖЕНИЯ ==================
     async function init() {
       if (localStorage.getItem('theme') === 'light') {
         document.body.classList.add('light-theme');
       }
-
-      await tryCreateInitialAccounts();
-
       onAuthStateChanged(auth, async (user) => {
         currentUser = user;
         if (user) {
-          currentUserDoc = await fetchUserDoc(user.uid);
-          if (!currentUserDoc) {
-            await signOut(auth);
-            return showToast('Ошибка профиля. Обратитесь к администратору.', 'error');
-          }
+          currentUserDoc = await ensureUserDoc(user.uid, user.email);
           updateNewPostVisibility();
-          updateHeaderButtons();
-          if (currentView === 'auth' || (currentView === 'feed' && !mainViewEl.innerHTML)) {
-            loadFeed();
-          }
+          updateNav();
+          loadFeed();
         } else {
           currentUserDoc = null;
           updateNewPostVisibility();
-          updateHeaderButtons();
+          updateNav();
           showAuthForm();
         }
       });
-
-      window.loadFeed = loadFeed;
-      window.loadProfile = loadProfile;
-      window.loadAdminPanel = loadAdminPanel;
     }
-
     init();
   </script>
 
   <style>
-    /* ==================== СОВРЕМЕННЫЙ ДИЗАЙН С АНИМАЦИЯМИ ==================== */
+    /* ==================== СТИЛИ (ТЁМНАЯ/СВЕТЛАЯ ТЕМА, АНИМАЦИИ) ==================== */
     :root {
       --bg: #0f0f1a;
       --bg2: #1a1a2e;
@@ -839,32 +698,18 @@
 
     .btn {
       background: var(--btn-gradient);
-      color: white;
-      border: none;
-      padding: 10px 20px;
-      border-radius: 30px;
-      font-weight: 600;
-      cursor: pointer;
+      color: white; border: none;
+      padding: 10px 20px; border-radius: 30px;
+      font-weight: 600; cursor: pointer;
       transition: all var(--transition);
       box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-      letter-spacing: 0.3px;
-      position: relative;
-      overflow: hidden;
-      white-space: nowrap;
+      letter-spacing: 0.3px; position: relative;
+      overflow: hidden; white-space: nowrap;
       font-size: 0.9rem;
     }
-    .btn:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 8px 25px rgba(0,0,0,0.3);
-      filter: brightness(1.1);
-    }
+    .btn:hover { transform: translateY(-2px); box-shadow: 0 8px 25px rgba(0,0,0,0.3); filter: brightness(1.1); }
     .btn:active { transform: translateY(0); }
-    .btn.outline {
-      background: transparent;
-      border: 2px solid var(--accent);
-      color: var(--accent);
-      box-shadow: none;
-    }
+    .btn.outline { background: transparent; border: 2px solid var(--accent); color: var(--accent); box-shadow: none; }
     .btn.small { padding: 6px 14px; font-size: 0.8rem; }
     .btn.full-width { width: 100%; justify-content: center; margin-top: 10px; }
     .btn.danger { background: linear-gradient(135deg, #e74c3c, #c0392b); }
@@ -872,10 +717,9 @@
 
     #header {
       display: flex; justify-content: space-between; align-items: center;
-      padding: 15px 0; border-bottom: 1px solid var(--border);
+      padding: 15px 20px; border-bottom: 1px solid var(--border);
       margin-bottom: 20px; backdrop-filter: blur(10px);
       background: var(--glass); border-radius: 0 0 var(--radius) var(--radius);
-      padding: 12px 20px;
     }
     .logo {
       font-size: 1.6rem; font-weight: 800;
@@ -887,28 +731,24 @@
 
     #new-post-area {
       background: var(--card); backdrop-filter: blur(16px);
-      border-radius: var(--radius); padding: 15px; margin-bottom: 20px;
-      border: 1px solid var(--border); box-shadow: var(--shadow);
+      border-radius: var(--radius); padding: 15px;
+      margin-bottom: 20px; border: 1px solid var(--border);
+      box-shadow: var(--shadow);
     }
 
     .post {
       background: var(--card); backdrop-filter: blur(10px);
-      border-radius: var(--radius); padding: 15px; margin-bottom: 15px;
-      border: 1px solid var(--border); box-shadow: var(--shadow);
-      transition: transform var(--transition), box-shadow var(--transition);
+      border-radius: var(--radius); padding: 15px;
+      margin-bottom: 15px; border: 1px solid var(--border);
+      box-shadow: var(--shadow); transition: transform var(--transition), box-shadow var(--transition);
     }
-    .post:hover {
-      transform: translateY(-3px); box-shadow: 0 12px 40px rgba(0,0,0,0.5);
-    }
+    .post:hover { transform: translateY(-3px); box-shadow: 0 12px 40px rgba(0,0,0,0.5); }
     .post-avatar {
       width: 44px; height: 44px; border-radius: 50%; object-fit: cover;
       border: 2px solid var(--accent); cursor: pointer; background: #444;
     }
     .post-actions { display: flex; gap: 25px; color: var(--text2); margin-top: 5px; }
-    .action {
-      cursor: pointer; display: flex; align-items: center; gap: 5px;
-      transition: color 0.2s;
-    }
+    .action { cursor: pointer; display: flex; align-items: center; gap: 5px; transition: color 0.2s; }
     .action:hover { color: var(--accent); }
     .like-btn.liked { color: #e74c3c; animation: pulse 0.5s; }
     .verified-icon { font-size: 0.9rem; margin-left: 3px; }
@@ -918,8 +758,7 @@
 
     .profile-card {
       text-align: center; padding: 30px; background: var(--card);
-      border-radius: var(--radius); box-shadow: var(--shadow);
-      backdrop-filter: blur(10px);
+      border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(10px);
     }
     .profile-avatar {
       width: 120px; height: 120px; border-radius: 50%; object-fit: cover;
@@ -937,7 +776,6 @@
       width: 90%; max-width: 550px; max-height: 85vh; overflow-y: auto;
       box-shadow: var(--shadow); border: 1px solid var(--border);
     }
-    .modal-enter { animation: fadeInUp 0.3s ease; }
 
     .toast {
       position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
@@ -948,9 +786,7 @@
     .toast.success { background: #2ecc71; }
     .toast.error { background: #e74c3c; }
 
-    .auth-container {
-      display: flex; justify-content: center; align-items: center; min-height: 80vh;
-    }
+    .auth-container { display: flex; justify-content: center; align-items: center; min-height: 80vh; }
     .auth-card {
       background: var(--card); backdrop-filter: blur(20px);
       border-radius: 24px; padding: 35px 30px; width: 100%; max-width: 420px;
@@ -958,35 +794,20 @@
     }
     .auth-title {
       font-size: 2rem; font-weight: 800;
-      background: var(--gradient);
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-      text-align: center; margin-bottom: 5px;
+      background: var(--gradient); -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent; text-align: center; margin-bottom: 5px;
     }
-    .auth-subtitle {
-      text-align: center; color: var(--text2); margin-bottom: 25px; font-size: 0.95rem;
-    }
-    .auth-tabs {
-      display: flex; gap: 10px; margin-bottom: 25px;
-      background: rgba(255,255,255,0.05); border-radius: 30px; padding: 4px;
-    }
-    .auth-tabs .btn {
-      flex: 1; text-align: center; background: transparent; color: var(--text2);
-      box-shadow: none; padding: 10px; border-radius: 30px; font-weight: 600;
-    }
-    .auth-tabs .btn.active {
-      background: var(--btn-gradient); color: white;
-      box-shadow: 0 4px 15px rgba(0,0,0,0.3);
-    }
+    .auth-subtitle { text-align: center; color: var(--text2); margin-bottom: 25px; font-size: 0.95rem; }
+    .auth-tabs { display: flex; gap: 10px; margin-bottom: 25px; background: rgba(255,255,255,0.05); border-radius: 30px; padding: 4px; }
+    .auth-tabs .btn { flex: 1; text-align: center; background: transparent; color: var(--text2); box-shadow: none; padding: 10px; border-radius: 30px; font-weight: 600; }
+    .auth-tabs .btn.active { background: var(--btn-gradient); color: white; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }
     .auth-form { display: flex; flex-direction: column; gap: 12px; }
     .input-group {
-      display: flex; align-items: center;
-      background: rgba(255,255,255,0.07); border: 1px solid var(--border);
-      border-radius: 12px; padding: 0 15px;
+      display: flex; align-items: center; background: rgba(255,255,255,0.07);
+      border: 1px solid var(--border); border-radius: 12px; padding: 0 15px;
       transition: border-color var(--transition), box-shadow var(--transition);
     }
-    .input-group:focus-within {
-      border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,77,109,0.2);
-    }
+    .input-group:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,77,109,0.2); }
     .input-group span { font-size: 1.2rem; margin-right: 10px; opacity: 0.7; }
     .input-group input {
       width: 100%; padding: 12px 0; background: transparent; border: none;
@@ -998,33 +819,24 @@
       padding: 12px 15px; border-radius: 8px; color: #ffc107;
       font-size: 0.85rem; margin-bottom: 10px; backdrop-filter: blur(5px);
     }
-    .custom-file-upload {
-      display: flex; align-items: center; gap: 12px; margin: 5px 0;
-    }
+    .custom-file-upload { display: flex; align-items: center; gap: 12px; margin: 5px 0; }
     .custom-file-upload input[type="file"] { display: none; }
     .file-label {
       background: var(--btn-gradient); color: white; padding: 10px 18px;
       border-radius: 30px; cursor: pointer; font-weight: 600;
-      transition: transform var(--transition); display: inline-flex;
-      align-items: center; gap: 6px;
+      transition: transform var(--transition); display: inline-flex; align-items: center; gap: 6px;
     }
     .file-label:hover { transform: scale(1.05); }
-    .file-name {
-      color: var(--text2); font-size: 0.85rem; flex: 1;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
+    .file-name { color: var(--text2); font-size: 0.85rem; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .admin-user, .admin-post {
       padding: 10px; border-bottom: 1px solid var(--border);
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
     }
     .admin-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+    .search-input { width: 100%; padding: 10px; margin: 10px 0; border-radius: 8px; border: 1px solid var(--border); background: var(--bg2); color: var(--text); }
 
-    .loader {
-      width: 40px; height: 40px; border: 4px solid var(--border);
-      border-top-color: var(--accent); border-radius: 50%;
-      animation: spin 0.8s linear infinite; margin: 20px auto;
-    }
+    .loader { width: 40px; height: 40px; border: 4px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; margin: 20px auto; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .empty-state { text-align: center; color: var(--text2); padding: 40px; }
     .hidden { display: none !important; }
@@ -1033,8 +845,7 @@
 
     input, textarea {
       width: 100%; padding: 10px; margin: 5px 0; border-radius: 8px;
-      border: 1px solid var(--border); background: var(--bg2);
-      color: var(--text); font-family: inherit;
+      border: 1px solid var(--border); background: var(--bg2); color: var(--text); font-family: inherit;
     }
     textarea { resize: vertical; min-height: 60px; }
     .form-group { margin-bottom: 10px; }
